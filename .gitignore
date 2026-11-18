@@ -43,3 +43,6 @@ wheels/
 .installed.cfg
 *.egg
 MANIFEST
+
+training_records_ingolstadt/
+plots_ingolstadt/

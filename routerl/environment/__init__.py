@@ -18,3 +18,4 @@ from .observations import TripInfoWithETARouteCongestion
 from .observations import RouteCongestion
 
 from .environment import TrafficEnvironment
+from .rerouting_environment import ReroutingTrafficEnvironment

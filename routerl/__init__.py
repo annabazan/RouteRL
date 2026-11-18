@@ -23,7 +23,8 @@ from .environment import (
     generate_agent_data,
     SumoSimulator,
     TrafficEnvironment,
-    MachineAgent
+    MachineAgent,
+    ReroutingTrafficEnvironment
 )
 
 from .human_learning import (

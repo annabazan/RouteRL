@@ -169,7 +169,7 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
 
     def _initialize_machine_agents(self) -> None:
         """Register AVs as PettingZoo agents with exit observations and a Discrete(num_options) space."""
-        sorted_machine_agents = sorted(self.machine_agents, key=lambda agent: agent.start_time)
+        sorted_machine_agents = sorted(self.machine_agents, key=lambda agent: (agent.start_time, agent.id))
         self.possible_agents = [str(agent.id) for agent in sorted_machine_agents]
         self.n_agents = len(self.possible_agents)
         self.agent_name_mapping = dict(zip(self.possible_agents, range(self.n_agents)))

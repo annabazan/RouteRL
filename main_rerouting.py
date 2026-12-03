@@ -1,5 +1,11 @@
-# Variant: AVs decide en route whether to reroute (keep / reroute now)
+# Variant: AVs decide en route which of K exits of the junction ahead to take
+# (then the fastest route from that exit to the destination).
 # Based on main.py. Differences are marked with  # [change]
+#
+# Usage:
+#   python main_rerouting.py                                   # K=3, selfish AVs
+#   python main_rerouting.py --behavior cooperative            # K=3, cooperative AVs
+#   python main_rerouting.py --num-options 2                   # K=2
 
 # Introduction to the TrafficEnvironment
 
@@ -8,6 +14,7 @@
 # The aim of the framework is to simulate the coexistence of human drivers and Automated Vehicles (AVs) in city networks.
 
 
+import argparse
 import sys
 import os
 from tqdm import tqdm
@@ -30,11 +37,23 @@ sys.path.append(os.path.abspath(os.path.join(os.getcwd(), '../')))
 from routerl import ReroutingTrafficEnvironment  # [change]
 
 if __name__ == "__main__":
+    # [change] command line flags
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--num-options", type=int, default=3,
+                        help="number of exit slots K = size of the action space")
+    parser.add_argument("--behavior", default="selfish",
+                        help="AV reward: selfish, cooperative, collaborative, social, altruistic, ...")
+    parser.add_argument("--max-detour-ratio", type=float, default=2.0,
+                        help="offer a slower exit only if its ETA <= this x the fastest exit's ETA")
+    parser.add_argument("--max-trip-ratio", type=float, default=2.0,
+                        help="offer a slower exit only while elapsed + ETA <= this x free-flow trip time")
+    args = parser.parse_args()
+
     #### Define hyperparameters
     # Sampling
     frames_per_batch = 100  # Number of team frames collected per training iteration
-    # [change] one frame = one en-route decision; on ingolstadt ~77 decisions/day,
-    # so 50 x 100 frames is roughly 65 training days
+    # [change] one frame = one en-route decision; on ingolstadt ~100 decisions/day,
+    # so 50 x 100 frames is roughly 50 training days
     n_iters = 50  # Number of sampling and training iterations
     total_frames = frames_per_batch * n_iters
 
@@ -63,8 +82,9 @@ if __name__ == "__main__":
 
     # [change] network and per-network output folders (RouteRL clears the records folder at start)
     network_name = "ingolstadt"
-    records_folder = f"training_records_{network_name}"
-    plots_folder = f"plots_{network_name}"
+    run_name = f"{network_name}_K{args.num_options}_{args.behavior}"  # [change] one folder per variant
+    records_folder = f"training_records_{run_name}"
+    plots_folder = f"plots_{run_name}"
 
     env_params = {
         "agent_parameters": {
@@ -75,7 +95,7 @@ if __name__ == "__main__":
             },
             "machine_parameters":
                 {
-                    "behavior": "selfish",
+                    "behavior": args.behavior,  # [change]
                 }
         },
         "simulator_parameters": {
@@ -113,7 +133,13 @@ if __name__ == "__main__":
 
     # In our setup, road networks initially consist of human agents, with AVs introduced later. However, RouteRL is flexible and can operate with only AV agents, only human agents, or a mix of both.
 
-    env = ReroutingTrafficEnvironment(seed=42, save_detectors_info=False, **env_params)
+    env = ReroutingTrafficEnvironment(
+        seed=42, save_detectors_info=False,
+        num_options=args.num_options,  # [change]
+        max_detour_ratio=args.max_detour_ratio,  # [change]
+        max_trip_ratio=args.max_trip_ratio,  # [change]
+        **env_params,
+    )
 
     print("Number of total agents is: ", len(env.all_agents), "\n")
     print("Number of human agents is: ", len(env.human_agents), "\n")
@@ -173,8 +199,13 @@ if __name__ == "__main__":
         net, in_keys=[("agents", "observation")], out_keys=[("agents", "action_value")]
     )
 
+    # [change] the env puts an "action_mask" in infos (exits that do not exist are masked);
+    # PettingZooWrapper exposes it under this key, Q-values of masked actions are ignored
+    action_mask_key = ("agents", "action_mask")
+
     value_module = QValueModule(
         action_value_key=("agents", "action_value"),
+        action_mask_key=action_mask_key,  # [change]
         out_keys=[
             env.action_key,
             ("agents", "action_value"),
@@ -193,6 +224,7 @@ if __name__ == "__main__":
             eps_end=eps_end,
             annealing_num_steps=int(total_frames * exploration_fraction),
             action_key=env.action_key,
+            action_mask_key=action_mask_key,  # [change] explore only among existing exits
             spec=env.action_spec,
         ),
     )

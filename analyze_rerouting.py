@@ -60,9 +60,14 @@ def main():
 
     if "decisions" in df:
         av = after[after.kind == "AV"]
-        per_day = av.groupby(["phase", "ep"]).agg(decisions=("decisions", "sum"), reroutes=("reroutes", "sum"))
+        aggs = dict(decisions=("decisions", "sum"), reroutes=("reroutes", "sum"))
+        if "non_fastest" in df:  # options mode: decisions where a slower-than-fastest exit was picked
+            aggs["non_fastest"] = ("non_fastest", "sum")
+        per_day = av.groupby(["phase", "ep"]).agg(**aggs)
         summary = per_day.groupby("phase").mean()
         summary["reroute share"] = summary.reroutes / summary.decisions
+        if "non_fastest" in summary:
+            summary["non-fastest share"] = summary.non_fastest / summary.decisions
         summary["decisions per AV"] = summary.decisions / len(av_ids)
         print("AV decisions per day:")
         print(summary.round(2).to_string(), "\n")
@@ -70,7 +75,8 @@ def main():
         test = av[av.phase == "3 test"]
         before = baseline[baseline.id.isin(av_ids)].groupby("id").travel_time.mean().rename("tt before (human)")
         per_av = test.groupby("id").agg(tt_test=("travel_time", "mean"), tt_test_sd=("travel_time", "std"),
-                                        decisions=("decisions", "mean"), reroutes=("reroutes", "mean"))
+                                        decisions=("decisions", "mean"), reroutes=("reroutes", "mean"),
+                                        **({"non_fastest": ("non_fastest", "mean")} if "non_fastest" in test else {}))
         per_av = per_av.join(before)
         per_av["tt change"] = per_av.tt_test - per_av["tt before (human)"]
         print("Per AV in the test phase (means per day):")

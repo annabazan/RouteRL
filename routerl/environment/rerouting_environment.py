@@ -30,8 +30,13 @@ decision requests; ``agent_selection`` always points at the AV that is
 currently at a decision point. An AV may therefore act zero, one or many
 times per day.
 
-Rewards are sparse: 0 for intermediate decisions, and the usual RouteRL
-reward (e.g. -travel time for selfish AVs) for every AV at the end of the day.
+Rewards are per decision (a stopwatch per AV): when an AV reaches its next
+decision point it gets -(minutes since its previous decision); when it arrives,
+-(minutes since its last decision). The first decision only starts the clock, so
+an AV's rewards over a day sum to -(minutes from its first decision to arrival).
+The reward appears in ``rewards`` in the step in which it becomes known, i.e. in
+the step of whichever AV was acting then. ``infos[agent]["arrived"]`` is True in
+the step in which the AV arrived (its last reward).
 """
 
 import heapq
@@ -188,14 +193,15 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
         return mask
 
     def _reset_infos(self, extra: dict = None) -> None:
-        """Give every AV an 'action_mask' in infos.
+        """Give every AV 'action_mask', 'arrived' and 'reroutes' in infos.
 
-        TorchRL's PettingZooWrapper detects the action mask from env.infos right
-        after reset() (when the wrapper is built), so the key must always be there.
-        Only the mask of the currently acting AV is used.
+        TorchRL's PettingZooWrapper builds its info spec from env.infos right
+        after reset() (when the wrapper is built), so every key used later in the
+        day must already be there. Only the mask of the currently acting AV is used.
         """
         extra = extra or {}
-        self.infos = {a: {"action_mask": self._mask(), **extra.get(a, {})} for a in self.possible_agents}
+        self.infos = {a: {"action_mask": self._mask(), "arrived": False, "reroutes": 0,
+                          **extra.get(a, {})} for a in self.possible_agents}
 
     def observe(self, agent: str) -> np.ndarray:
         """Return a copy of the agent's last observation."""
@@ -227,6 +233,10 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
 
         agent = self.agent_selection
         self._cumulative_rewards[agent] = 0
+        # rewards and arrival flags describe only what happens during this step
+        self._clear_rewards()
+        for a in self.infos:
+            self.infos[a]["arrived"] = False
 
         # 1) apply the action of the AV that was asked
         if self.pending is not None and self.pending[0] == agent:
@@ -239,11 +249,16 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
         if self._day_over():
             self.day += 1
             self._add_reroute_stats_to_records()
+            stopwatch_rewards = {a: self.rewards.get(a, 0.0) for a in self.possible_agents}
+            # still needed: writes the reward column of the records and lets humans learn;
+            # it also sets the end-of-day AV rewards, which are replaced by the stopwatch ones
             self._assign_rewards()
+            self.rewards.update(stopwatch_rewards)
             done = not (self.day % self.number_of_days)
             self.truncations = {a: done for a in self.agents}
             self.terminations = {a: done for a in self.agents}
-            self._reset_infos({a: {"reroutes": self.reroutes.get(a, 0)} for a in self.agents})
+            self._reset_infos({a: {"reroutes": self.reroutes.get(a, 0),
+                                   "arrived": self.infos[a]["arrived"]} for a in self.agents})
             self.last_episode_reroutes = dict(self.reroutes)
             self._reset_episode()
             # Multi-day episodes: immediately simulate up to the first decision of the next day.
@@ -251,8 +266,6 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
             if not done:
                 self._new_day_state()
                 self._advance_to_next_decision()
-        else:
-            self._clear_rewards()
 
         self._accumulate_rewards()
 
@@ -272,6 +285,7 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
         self.decisions = {}
         self.non_fastest = {}
         self._weights_timestep = None
+        self._clock = {}  # vid -> sim time [s] of its last decision (stopwatch)
         self._departures = {}
         for a in getattr(self, "all_agents", []):
             self._departures.setdefault(a.start_time, []).append(a)
@@ -315,6 +329,7 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
                     self.pending = (vid, edge, options)
                     self.agent_selection = vid
                     self.decisions[vid] = self.decisions.get(vid, 0) + 1
+                    self._lap(vid, self.simulator.timestep)
                     return
 
             # departures at this timestep: humans choose a route as usual, AVs start on route 0
@@ -329,7 +344,34 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
 
             travel_times = self._help_step(actions)   # adds vehicles + one simulationStep
             self.travel_times_list.extend(travel_times)
+            self._stop_clocks_on_arrival(travel_times)
             self.decision_queue.extend(self._detect_decision_points())
+
+    def _lap(self, vid: str, now: float) -> None:
+        """Stopwatch: close the AV's current decision interval and start a new one.
+
+        If the AV has decided before, it is rewarded -(minutes since that decision).
+        The first decision of the day only starts the clock.
+        """
+        start = self._clock.get(vid)
+        if start is not None:
+            self.rewards[vid] = self.rewards.get(vid, 0.0) - (now - start) / 60.0
+        self._clock[vid] = now
+
+    def _stop_clocks_on_arrival(self, travel_times) -> None:
+        """Give arriving AVs the reward of their last decision and mark them as arrived.
+
+        The arrival time is start time + travel time, which for teleported vehicles
+        is the penalty travel time set by the base environment.
+        """
+        for entry in travel_times:
+            vid = str(entry[kc.AGENT_ID])
+            if vid not in self._clock:  # human, or an AV that never had to decide
+                continue
+            arrival = entry[kc.AGENT_START_TIME] + entry[kc.TRAVEL_TIME] * 60.0
+            self._lap(vid, arrival)
+            del self._clock[vid]
+            self.infos[vid]["arrived"] = True
 
     def _detect_decision_points(self) -> list:
         """Return (vid, edge) for AVs that just entered a new edge with a real route choice."""

@@ -21,7 +21,12 @@ In standard RouteRL each AV picks one route per day. Here, an AV can decide agai
   These rules stop exploring AVs from wandering around the city.
 - **Observation.** Each observation has 3 global features (elapsed time, trip progress, reroutes so far). Then, for each of the K exit slots, it has 6 features: ETA, gap to the best exit, congestion, the share of other AVs heading there, whether the exit is on the current route, and whether the slot is valid.
 - **Turn order.** The env is still a PettingZoo AEC env, but it uses a queue of decision requests instead of one turn per AV per day. As a result, an AV may act zero, one or many times per day.
-- **Rewards.** Rewards are sparse: 0 for intermediate decisions, then the usual RouteRL reward for the AV's `behavior` at the end of the day (e.g. −travel time for selfish AVs).
+- **Rewards.** Each AV has a stopwatch, and its reward is the negative time (in minutes) until its next decision.
+  - When an AV reaches its next decision point, it gets −(minutes since its previous decision).
+  - When it arrives, it gets −(minutes since its last decision), and `infos[agent]["arrived"]` is True in that step.
+  - The first decision only starts the clock, so an AV's rewards over a day sum to −(minutes from its first decision to arrival).
+  - A reward is reported in the step in which it becomes known, which is usually a step in which another AV was acting.
+  - The `reward` column of the episode CSVs still holds the usual end-of-day RouteRL reward for the AV's `behavior`.
 - **Humans.** Human drivers are unchanged. They pick one route per day with the Gawron model.
 - **Logging.** Each day's `episodes/epN.csv` gets three extra columns per vehicle:
   - `decisions`: how many times it was asked;

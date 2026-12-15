@@ -15,11 +15,18 @@ mask the missing actions via ``infos[agent]["action_mask"]`` (TorchRL's
 PettingZooWrapper exposes it as ("agents", "action_mask")). Picking a slower
 exit lets cooperative AVs give way to others.
 
-A "real choice" (see _has_choice) means: the edge is not a pass-through edge
-(roundabout ring or shorter than `min_decision_edge_length`), and there are
->= 2 options leading to the destination whose free-flow times differ by at
-most `max_detour_ratio`. Junctions behind pass-through edges are decided
-earlier, on the last normal edge before them (a roundabout = one decision).
+A decision point (see _has_choice) is every edge that is not a pass-through
+edge (roundabout ring or shorter than `min_decision_edge_length`) and whose
+junction ahead has >= 2 options leading to the destination. Junctions behind
+pass-through edges are decided earlier, on the last normal edge before them
+(a roundabout = one decision).
+
+Simple variant: no other filters. Every exit that can reach the destination is
+offered (up to K), however slow, and loops / revisiting edges are allowed, so
+exploring AVs may wander around the network (a random walk that always keeps
+a full route to the destination). To keep days finite, an AV still driving
+`max_trip_minutes` after its departure is removed from the simulation and
+counted as arrived with travel time = max_trip_minutes (see _enforce_trip_limit).
 
 Human agents are unchanged: they still pick one route per day and learn
 day-to-day.
@@ -33,7 +40,8 @@ times per day.
 Rewards are per decision (a stopwatch per AV): when an AV reaches its next
 decision point it gets -(minutes since its previous decision); when it arrives,
 -(minutes since its last decision). The first decision only starts the clock, so
-an AV's rewards over a day sum to -(minutes from its first decision to arrival).
+an AV's rewards over a day sum to -(minutes from its first decision to arrival),
+so every reward is <= 0 and a timed-out AV pays the whole time it was driving.
 The reward appears in ``rewards`` in the step in which it becomes known, i.e. in
 the step of whichever AV was acting then. ``infos[agent]["arrived"]`` is True in
 the step in which the AV arrived (its last reward).
@@ -94,15 +102,14 @@ class _RerouteObservations:
 
 
 class ReroutingTrafficEnvironment(TrafficEnvironment):
-    """TrafficEnvironment where AVs pick an exit at every junction with a real choice."""
+    """TrafficEnvironment where AVs pick an exit at every junction with >= 2 ways to the destination."""
 
     def __init__(self, *args,
                  num_options: int = 3,
                  min_decision_edge_length: float = 25.0,
-                 max_detour_ratio: float = 2.0,
-                 max_trip_ratio: float = 2.0,
                  roundabout_single_decision: bool = True,
                  vehicle_class: str = "passenger",
+                 max_trip_minutes: float = 60.0,
                  **kwargs):
         """
         Args (in addition to TrafficEnvironment's):
@@ -111,28 +118,22 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
                 (infos[agent]["action_mask"]).
             min_decision_edge_length: AVs are not asked on edges shorter than this [m].
                 0 disables the filter.
-            max_detour_ratio: ask only if the second-best exit is at most this many times
-                slower than the best one (free-flow time); also drops exits whose current
-                ETA exceeds this many times the fastest exit's ETA. None disables both.
-            max_trip_ratio: a slower-than-fastest exit is offered only if
-                elapsed time + its ETA stays within this many times the free-flow trip time.
-                Together with the no-revisit rule (exits whose route uses an edge the AV has
-                already driven today are not offered) this stops AVs from wandering around
-                the city when they pick slower exits again and again (e.g. while exploring).
-                The fastest exit is always offered. None disables the budget.
             roundabout_single_decision: one decision before entering a roundabout
                 instead of one per ring edge.
             vehicle_class: SUMO vehicle class used to ignore edges AVs may not use
                 (footways, cycleways, rail, ...).
+            max_trip_minutes: an AV still driving this many minutes after departure is
+                removed and counted as arrived with travel time = max_trip_minutes
+                (loops are allowed, so without it a day could last very long).
+                None disables the limit.
         """
         if num_options < 2:
             raise ValueError("num_options must be >= 2")
         self.num_options = num_options
         self.min_decision_edge_length = min_decision_edge_length
-        self.max_detour_ratio = max_detour_ratio
-        self.max_trip_ratio = max_trip_ratio
         self.roundabout_single_decision = roundabout_single_decision
         self.vehicle_class = vehicle_class
+        self.max_trip_minutes = max_trip_minutes
 
         # These must exist before super().__init__, because it may call
         # _initialize_machine_agents() when AVs are created up front.
@@ -278,7 +279,6 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
         self.decision_queue = []
         self.pending = None
         self._last_edge = {}
-        self._visited = {}  # vid -> edges driven today (no-revisit rule)
         self._dest_edge = {}
         self._ff_trip = {}
         self.reroutes = {}
@@ -286,6 +286,7 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
         self.non_fastest = {}
         self._weights_timestep = None
         self._clock = {}  # vid -> sim time [s] of its last decision (stopwatch)
+        self.timed_out = set()  # AVs removed by the trip limit today
         self._departures = {}
         for a in getattr(self, "all_agents", []):
             self._departures.setdefault(a.start_time, []).append(a)
@@ -297,6 +298,7 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
         decisions:   how many times the vehicle was asked
         non_fastest: how many times it picked an exit other than the fastest one;
                      should go to ~0 for selfish AVs
+        timed_out:   1 if the vehicle was removed by the trip limit (max_trip_minutes)
         Humans are never asked, so all are 0 for them. Every entry gets all keys,
         so the CSV has a consistent schema.
         """
@@ -305,6 +307,7 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
             entry["reroutes"] = self.reroutes.get(vid, 0)
             entry["decisions"] = self.decisions.get(vid, 0)
             entry["non_fastest"] = self.non_fastest.get(vid, 0)
+            entry["timed_out"] = int(vid in self.timed_out)
 
     def _day_over(self) -> bool:
         """True when the simulation time is over and every vehicle has arrived."""
@@ -343,6 +346,10 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
                 actions.append((agent, action))
 
             travel_times = self._help_step(actions)   # adds vehicles + one simulationStep
+            # a vehicle removed by the trip limit is already in travel_times_list;
+            # ignore it if SUMO reports it again
+            travel_times = [t for t in travel_times if str(t[kc.AGENT_ID]) not in self.timed_out]
+            travel_times += self._enforce_trip_limit()
             self.travel_times_list.extend(travel_times)
             self._stop_clocks_on_arrival(travel_times)
             self.decision_queue.extend(self._detect_decision_points())
@@ -361,20 +368,49 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
     def _stop_clocks_on_arrival(self, travel_times) -> None:
         """Give arriving AVs the reward of their last decision and mark them as arrived.
 
-        The arrival time is start time + travel time, which for teleported vehicles
-        is the penalty travel time set by the base environment.
+        The arrival time is the current simulation time (for a normal arrival this
+        equals start time + travel time). Teleported vehicles get a fixed penalty
+        travel time in the records, which is not used here: the stopwatch counts the
+        real time, so the last reward is never positive.
         """
         for entry in travel_times:
             vid = str(entry[kc.AGENT_ID])
             if vid not in self._clock:  # human, or an AV that never had to decide
                 continue
-            arrival = entry[kc.AGENT_START_TIME] + entry[kc.TRAVEL_TIME] * 60.0
-            self._lap(vid, arrival)
+            self._lap(vid, self.simulator.timestep)
             del self._clock[vid]
             self.infos[vid]["arrived"] = True
 
+    def _enforce_trip_limit(self) -> list:
+        """Remove AVs driving longer than max_trip_minutes; return their travel time entries.
+
+        Each entry looks like the ones built by _help_step (travel time + the AV's
+        action dict), with travel time = max_trip_minutes.
+        """
+        if self.max_trip_minutes is None:
+            return []
+        conn = self.simulator.sumo_connection
+        limit = self.max_trip_minutes * 60.0
+        active = set(conn.vehicle.getIDList())
+        entries = []
+        for vid in self.possible_agents:
+            if vid not in active or vid in self.timed_out:
+                continue
+            action = self.episode_actions.get(int(vid))
+            if action is None or self.simulator.timestep - action[kc.AGENT_START_TIME] < limit:
+                continue
+            conn.vehicle.remove(vid)
+            self.simulator.waiting_vehicles.pop(vid, None)
+            self.timed_out.add(vid)
+            logging.info(f"Timestep #{self.simulator.timestep}: removing {vid}, "
+                         f"trip longer than {self.max_trip_minutes} min")
+            entries.append({kc.TRAVEL_TIME: self.max_trip_minutes, **action})
+        if entries:  # drop decision requests of removed vehicles
+            self.decision_queue = [(v, e) for v, e in self.decision_queue if v not in self.timed_out]
+        return entries
+
     def _detect_decision_points(self) -> list:
-        """Return (vid, edge) for AVs that just entered a new edge with a real route choice."""
+        """Return (vid, edge) for AVs that just entered a new decision edge (see _has_choice)."""
         conn = self.simulator.sumo_connection
         active = set(conn.vehicle.getIDList())
         requests = []
@@ -385,7 +421,6 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
             if not edge or edge.startswith(":") or self._last_edge.get(vid) == edge:
                 continue
             self._last_edge[vid] = edge
-            self._visited.setdefault(vid, set()).add(edge)
             if vid not in self._dest_edge:
                 route = conn.vehicle.getRoute(vid)
                 self._dest_edge[vid] = route[-1]
@@ -406,8 +441,7 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
         and its options are all the ways out of the group of pass-through edges ahead
         (e.g. every exit of a roundabout = one decision before entering it).
 
-        The vehicle is asked if there are >= 2 options that reach `dest` and the second
-        best is at most `max_detour_ratio` times slower than the best (free-flow time).
+        The vehicle is asked if there are >= 2 options that reach `dest`, however slow.
         Only edges the vehicle class may use are considered. Cached per (edge, dest).
         """
         key = (edge, dest)
@@ -430,29 +464,15 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
         return edge.getLength() < self.min_decision_edge_length
 
     def _compute_has_choice(self, edge: str, dest: str) -> bool:
-        """Uncached version of _has_choice: compare free-flow costs of all options to `dest`."""
+        """Uncached version of _has_choice: count the options that can reach `dest`."""
         e = self._net.getEdge(edge)
         if self._is_pass_through(e):
             return False
 
         dest_edge = self._net.getEdge(dest)
-        costs = []
-        for option, cost_before, _ in self._options(e, dest_edge):
-            if option is dest_edge:
-                cost = self._ff_time[dest]
-            else:
-                path, cost = self._net.getFastestPath(option, dest_edge, vClass=self.vehicle_class)
-                self._reach_cache[(option.getID(), dest)] = path is not None
-                if path is None:
-                    continue
-            costs.append(cost_before + cost)
-
-        if len(costs) < 2:
-            return False
-        if self.max_detour_ratio is None:
-            return True
-        best, second = sorted(costs)[:2]
-        return second <= self.max_detour_ratio * best
+        n = sum(1 for option, _, _ in self._options(e, dest_edge)
+                if option is dest_edge or self._reachable(option, dest_edge))
+        return n >= 2
 
     def _options(self, edge, dest_edge) -> list:
         """Ways to continue after `edge`, as (option_edge, cost_before, head).
@@ -501,10 +521,8 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
         Each option is a dict: edge (exit id), route ([edge] + pass-through edges +
         fastest path from the exit to the destination), eta (current travel times),
         ff (free-flow time of that route) and is_current (exit lies on the current route).
-        Exits that cannot reach the destination or whose fastest path loops back through
-        `edge` are dropped. Sorted by eta (index 0 = fastest). Slower exits are filtered
-        by max_detour_ratio, max_trip_ratio and the no-revisit rule; the fastest exit is
-        always kept. At most num_options. Call _refresh_weights() first.
+        Only exits that cannot reach the destination are dropped; loops are allowed.
+        Sorted by eta (index 0 = fastest), at most num_options. Call _refresh_weights() first.
         """
         conn = self.simulator.sumo_connection
         dest = self._dest_edge[vid]
@@ -522,7 +540,7 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
                 if not self._reachable(opt, dest_edge):
                     continue
                 tail = list(conn.simulation.findRoute(oid, dest).edges)
-                if not tail or edge in tail:  # unreachable, or loops back through this junction
+                if not tail:  # unreachable
                     continue
             route = [edge] + list(head) + tail
             options.append({
@@ -533,22 +551,8 @@ class ReroutingTrafficEnvironment(TrafficEnvironment):
                 "is_current": oid in remaining,
             })
 
-        if not options:
-            return []
         options.sort(key=lambda o: o["eta"])
-        best, others = options[0], options[1:]
-
-        # slower exits: keep only reasonable ones (the fastest exit is always offered)
-        if self.max_detour_ratio is not None:
-            others = [o for o in others if o["eta"] <= self.max_detour_ratio * best["eta"]]
-        visited = self._visited.get(vid, set())
-        others = [o for o in others if not visited.intersection(o["route"][1:])]  # no loops
-        if self.max_trip_ratio is not None:
-            agent = next(a for a in self.machine_agents if str(a.id) == vid)
-            elapsed = self.simulator.timestep - agent.start_time
-            budget = self.max_trip_ratio * self._ff_trip[vid]
-            others = [o for o in others if elapsed + o["eta"] <= budget]
-        return [best] + others[: self.num_options - 1]
+        return options[: self.num_options]
 
     # number of edges right after the junction used to measure how many AVs plan to go there
     AV_LOAD_EDGES = 5

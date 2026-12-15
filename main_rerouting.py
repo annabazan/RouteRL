@@ -43,10 +43,8 @@ if __name__ == "__main__":
                         help="number of exit slots K = size of the action space")
     parser.add_argument("--behavior", default="selfish",
                         help="AV reward: selfish, cooperative, collaborative, social, altruistic, ...")
-    parser.add_argument("--max-detour-ratio", type=float, default=2.0,
-                        help="offer a slower exit only if its ETA <= this x the fastest exit's ETA")
-    parser.add_argument("--max-trip-ratio", type=float, default=2.0,
-                        help="offer a slower exit only while elapsed + ETA <= this x free-flow trip time")
+    parser.add_argument("--max-trip-minutes", type=float, default=60.0,
+                        help="remove an AV still driving this many minutes after departure")
     args = parser.parse_args()
 
     #### Define hyperparameters
@@ -82,7 +80,7 @@ if __name__ == "__main__":
 
     # [change] network and per-network output folders (RouteRL clears the records folder at start)
     network_name = "ingolstadt"
-    run_name = f"{network_name}_K{args.num_options}_{args.behavior}"  # [change] one folder per variant
+    run_name = f"{network_name}_simple_K{args.num_options}_{args.behavior}"  # [change] one folder per variant
     records_folder = f"training_records_{run_name}"
     plots_folder = f"plots_{run_name}"
 
@@ -136,8 +134,7 @@ if __name__ == "__main__":
     env = ReroutingTrafficEnvironment(
         seed=42, save_detectors_info=False,
         num_options=args.num_options,  # [change]
-        max_detour_ratio=args.max_detour_ratio,  # [change]
-        max_trip_ratio=args.max_trip_ratio,  # [change]
+        max_trip_minutes=args.max_trip_minutes,  # [change]
         **env_params,
     )
 
